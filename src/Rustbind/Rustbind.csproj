@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- Roll forward if only a newer runtime is installed locally. -->
+    <RollForward>Major</RollForward>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>Rustbind</AssemblyName>
+    <RootNamespace>Rustbind</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Org TOML lib (path-dep convention; clone repo-lib/Tomatonl alongside).
+         BindConfig + overrides bind through TomlSerializer.Deserialize. -->
+    <ProjectReference Include="../../../../repo-lib/Tomatonl/src/Tomatonl/Tomatonl.csproj" />
+    <!-- The generator is referenced as an analyzer so the [TomlObject] binder codegen
+         runs over BindConfig / OverridesFile at compile time (reflection-free bind). -->
+    <ProjectReference Include="../../../../repo-lib/Tomatonl/src/Tomatonl.Generator/Tomatonl.Generator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+</Project>

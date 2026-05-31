@@ -1,0 +1,15 @@
+# Rust
+target/
+**/target/
+
+# .NET
+**/bin/
+**/obj/
+
+# scratch
+tmp/
+
+# generated codegen diagnostics (written beside a consumer's bindconfig, not here,
+# but guard against stray local runs)
+parity-report.txt
+residue.txt

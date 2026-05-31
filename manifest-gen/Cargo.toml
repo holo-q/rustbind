@@ -1,0 +1,23 @@
+# rustbind manifest-gen — the ABI-truth compiler.
+#
+# Crate-agnostic successor of ratatui-ffi/codegen. Parses ANY Rust crate's
+# `extern "C"` surface (its lib.rs) into bindings.json — the typed IR contract
+# every language emitter consumes. STANDALONE crate (not a workspace member of
+# any cdylib it parses) so `syn` & friends stay out of the shipped library's
+# dep tree. It exists purely to read a lib.rs and emit bindings.json.
+[package]
+name = "rustbind-manifest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "rustbind-manifest"
+path = "src/main.rs"
+
+[dependencies]
+syn = { version = "2", features = ["full", "extra-traits", "parsing", "printing"] }
+proc-macro2 = "1"
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
