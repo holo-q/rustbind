@@ -53,7 +53,12 @@ internal sealed class Emitter
         Blank();
         Line($"namespace {_cfg.Namespace};");
         Blank();
-        Line("internal static partial class Native");
+        // `unsafe` is required wherever a `delegate* unmanaged[Cdecl]<…>` callback type
+        // is named (function-pointer types are an unsafe-context-only spelling in C#).
+        // We add the modifier to the whole Native class only when the manifest actually
+        // carries a fn_ptr, so callback-free crates stay free of the modifier (and the
+        // consumer doesn't need <AllowUnsafeBlocks> unless it truly has callbacks).
+        Line(HasFnPtr() ? "internal static unsafe partial class Native" : "internal static partial class Native");
         OpenBrace();
 
         Resolver();
@@ -254,6 +259,22 @@ internal sealed class Emitter
                 Line($"public {TypeMap.Map(f.Type)} {Pascal(f.Name)};");
             CloseBrace();
         }
+    }
+
+    // True iff any IrType anywhere in the manifest is a fn_ptr (function-pointer
+    // callback). Decides whether the Native class needs the `unsafe` modifier.
+    // Walks fn params/returns, value-struct fields, and recurses through ptr
+    // pointees + nested fn_ptr params/ret so an embedded callback is never missed.
+    private bool HasFnPtr()
+    {
+        static bool Contains(IrType t) =>
+            t.Kind == "fn_ptr"
+            || (t.Elem is { } e && Contains(e))
+            || (t.Ret is { } r && Contains(r))
+            || (t.Params is { } ps && ps.Any(Contains));
+
+        return _m.Functions.Any(f => Contains(f.Ret) || f.Params.Any(p => Contains(p.Type)))
+            || _m.ValueStructs.Any(s => s.Fields.Any(fld => Contains(fld.Type)));
     }
 
     private void Functions()

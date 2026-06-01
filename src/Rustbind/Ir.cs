@@ -96,7 +96,7 @@ internal sealed class IrVariant
 }
 
 /// <summary>
-/// Tagged union on <see cref="Kind"/>: prim | char | void | ptr | struct.
+/// Tagged union on <see cref="Kind"/>: prim | char | void | ptr | struct | fn_ptr.
 /// Mirrors the IrType encoding documented in CODEGEN.md.
 /// </summary>
 internal sealed class IrType
@@ -106,4 +106,6 @@ internal sealed class IrType
     [JsonPropertyName("mutable")] public bool Mutable { get; init; }    // ptr
     [JsonPropertyName("opaque")] public bool Opaque { get; init; }      // struct
     [JsonPropertyName("elem")] public IrType? Elem { get; init; }       // ptr pointee
+    [JsonPropertyName("params")] public List<IrType>? Params { get; init; } // fn_ptr arg types (positional)
+    [JsonPropertyName("ret")] public IrType? Ret { get; init; }         // fn_ptr return type
 }

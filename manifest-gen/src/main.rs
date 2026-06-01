@@ -67,6 +67,15 @@ enum IrType {
     /// A named FFI struct. `opaque=false` ⇒ this is a value-struct with a known
     /// field layout (see `value_structs`); `opaque=true` ⇒ handle (void*).
     Struct { name: String, opaque: bool },
+    /// A bare C function pointer (`extern "C" fn(A, B) -> R`) — an FFI callback.
+    /// Params are positional (names are irrelevant across the ABI); `ret` is the
+    /// return type (`Void` for a `()`/defaulted return). Every inner type is
+    /// itself an `IrType`, recursively mapped — so an unmappable callback arg
+    /// still trips the loud panic, never a silently-half-typed pointer.
+    FnPtr {
+        params: Vec<IrType>,
+        ret: Box<IrType>,
+    },
 }
 
 #[derive(Serialize)]
@@ -252,6 +261,25 @@ fn try_map(ty: &Type, known: &Known) -> Option<IrType> {
             }
             // Non-FFI by value (Vec/Option/String/Line/Block/...): caller decides.
             None
+        }
+        // `extern "C" fn(args) -> ret` — an FFI callback pointer. Map each input's
+        // type and the output recursively; an unmappable inner type returns None so
+        // the strict mapper still panics loudly on genuinely-unknown ABI surface.
+        // Callback args are frequently unnamed (`fn(*mut c_void, *const RgMatch)`),
+        // hence only the `.ty` of each `BareFnArg` matters.
+        Type::BareFn(b) => {
+            let mut params = Vec::with_capacity(b.inputs.len());
+            for input in &b.inputs {
+                params.push(try_map(&input.ty, known)?);
+            }
+            let ret = match &b.output {
+                ReturnType::Default => IrType::Void,
+                ReturnType::Type(_, ty) => try_map(ty, known)?,
+            };
+            Some(IrType::FnPtr {
+                params,
+                ret: Box::new(ret),
+            })
         }
         _ => None,
     }
