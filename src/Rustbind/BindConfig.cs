@@ -95,6 +95,14 @@ public sealed partial class BindConfig
     /// </summary>
     public string OverridesPath { get; set; } = "";
 
+    /// <summary>
+    /// Stage 2 output: path to write the generated ergonomic-wrapper file (one C# file of
+    /// <c>partial sealed class</c> widget extensions). Optional — empty disables wrapper
+    /// generation (Stage 1 interop only). When set, the residue report is automatically
+    /// triaged into wrapped-now / deliberately-raw / still-unwrapped.
+    /// </summary>
+    public string WrappersOutPath { get; set; } = "";
+
     // ── naming deviations (consumer-specific casing lexicon) ────────────────
 
     /// <summary>

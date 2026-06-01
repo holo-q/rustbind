@@ -106,14 +106,20 @@ internal static partial class Parity
     /// NOWHERE under <paramref name="srcDir"/> except the generated Native.cs itself.
     /// These FFI exports have no ergonomic wrapper yet — the manual-work worklist.
     /// </summary>
-    internal static IReadOnlyList<string> Residue(Manifest m, string srcDir, string generatedNativePath, Naming naming)
+    internal static IReadOnlyList<string> Residue(
+        Manifest m, string srcDir, string generatedNativePath, Naming naming, string? alsoExclude = null)
     {
-        // Collect all C# source under src/ except the generated interop file.
-        var generatedFull = Path.GetFullPath(generatedNativePath);
+        // Collect all C# source under src/ except the generated interop file — and, when a
+        // wrapper file is being (re)generated this run, also exclude it, so the just-emitted
+        // wrappers do not self-cancel the worklist they exist to close (the triage report
+        // attributes them via the wrapper plan, not via this text scan).
+        var excludeFulls = new HashSet<string> { Path.GetFullPath(generatedNativePath) };
+        if (!string.IsNullOrEmpty(alsoExclude))
+            excludeFulls.Add(Path.GetFullPath(alsoExclude));
         var corpus = new StringBuilder();
         foreach (var path in Directory.EnumerateFiles(srcDir, "*.cs", SearchOption.AllDirectories))
         {
-            if (Path.GetFullPath(path) == generatedFull) continue;
+            if (excludeFulls.Contains(Path.GetFullPath(path))) continue;
             corpus.Append(File.ReadAllText(path)).Append('\n');
         }
         var text = corpus.ToString();
