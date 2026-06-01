@@ -266,8 +266,7 @@ internal sealed class Emitter
     private void EmitFunction(IrFunction f)
     {
         var methodName = _naming.MethodName(f.Name);
-        if (!string.IsNullOrEmpty(f.Doc))
-            Line($"/// <summary>{Escape(f.Doc!)}</summary>");
+        EmitDoc(f.Doc);
         if (!string.IsNullOrEmpty(f.CfgFeature))
             Line($"// cfg_feature = \"{f.CfgFeature}\" (gated upstream; presence reported via {_cfg.LibName}_feature_bits)");
         Line($"[DllImport(LibraryName, EntryPoint = \"{f.Name}\", CallingConvention = CallingConvention.Cdecl)]");
@@ -308,6 +307,29 @@ internal sealed class Emitter
         for (int i = 1; i < parts.Length; i++)
             sb.Append(char.ToUpperInvariant(parts[i][0])).Append(parts[i][1..]);
         return sb.ToString();
+    }
+
+    // Render a (possibly multi-line) Rust doc string as a C# XML doc comment.
+    // The manifest joins `///` doc lines with '\n'; a doc must therefore be split
+    // back across multiple `///` comment lines — a single Line() with embedded
+    // newlines leaks every line after the first OUT of the comment and into the
+    // code stream (CS1519 token soup). Single-line docs stay on one `<summary>`;
+    // multi-line docs open `<summary>` on its own line, emit each source line as
+    // its own `///` line, then close `</summary>`.
+    private void EmitDoc(string? doc)
+    {
+        if (string.IsNullOrEmpty(doc))
+            return;
+        var lines = doc.Replace("\r\n", "\n").Split('\n');
+        if (lines.Length == 1)
+        {
+            Line($"/// <summary>{Escape(lines[0])}</summary>");
+            return;
+        }
+        Line("/// <summary>");
+        foreach (var line in lines)
+            Line($"/// {Escape(line)}");
+        Line("/// </summary>");
     }
 
     private static string Escape(string s) => s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
