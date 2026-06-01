@@ -50,6 +50,7 @@ internal sealed class Emitter
         Line("using System.Runtime.InteropServices;");
         Line("using System.Reflection;");
         Line("using System.IO;");
+        Line("using System.Runtime.CompilerServices;");
         Blank();
         Line($"namespace {_cfg.Namespace};");
         Blank();
@@ -112,9 +113,22 @@ internal sealed class Emitter
         CloseBrace();
         CloseBrace();
         Blank();
+        // [ModuleInitializer] is what actually bootstraps the resolver: it runs once when
+        // the assembly's module loads, BEFORE any P/Invoke fires. Without it, EnsureResolver
+        // never runs (the call inside Resolve below was circular — Resolve only runs if the
+        // resolver is already registered). This is what lets the env-var / dev-target-dir
+        // search paths take effect at all when the .so isn't sitting next to the assembly.
+        // CA2255 warns against [ModuleInitializer] in libraries (unpredictable run time).
+        // For a native-interop binding it is exactly right: the DllImport resolver MUST be
+        // registered before the first P/Invoke, and module-load is the only hook that
+        // guarantees that without consumer boilerplate. Suppressed with intent.
+        Line("#pragma warning disable CA2255");
+        Line("[ModuleInitializer]");
+        Line("internal static void Initialize() => EnsureResolver();");
+        Line("#pragma warning restore CA2255");
+        Blank();
         Line("private static IntPtr Resolve(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)");
         OpenBrace();
-        Line("EnsureResolver();");
         Line("if (!string.Equals(libraryName, LibraryName, StringComparison.Ordinal))");
         Indented(() => Line("return IntPtr.Zero;"));
         Blank();
