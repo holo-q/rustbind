@@ -32,15 +32,23 @@ internal sealed class WrapperEmitter
     {
         Banner();
         Line("using System;");
-        Blank();
-        Line("namespace Ratatui;");
+        Line("using System.Runtime.InteropServices;");
         Blank();
 
-        // Group wrappers by widget, preserving manifest order within each group.
-        var byWidget = plan.Wrappers
+        // Two namespaces in one file ⇒ block-scoped (file-scoped can't be followed by another).
+        // Widget-attached wrappers live in `Ratatui`; headless statics in `Ratatui.Testing`.
+        var widgetWrappers = plan.Wrappers
+            .Where(w => w.Kind != WrapperPlanner.WrapperKind.HeadlessRender)
+            .ToList();
+        var headless = plan.Wrappers
+            .Where(w => w.Kind == WrapperPlanner.WrapperKind.HeadlessRender)
+            .ToList();
+
+        Line("namespace Ratatui");
+        OpenBrace();
+        var byWidget = widgetWrappers
             .GroupBy(w => w.Widget.ClassName)
             .OrderBy(g => g.Key, StringComparer.Ordinal);
-
         bool first = true;
         foreach (var group in byWidget)
         {
@@ -55,6 +63,25 @@ internal sealed class WrapperEmitter
                 firstMember = false;
                 EmitMember(w);
             }
+            CloseBrace();
+        }
+        CloseBrace();
+
+        if (headless.Count > 0)
+        {
+            Blank();
+            Line("namespace Ratatui.Testing");
+            OpenBrace();
+            Line("public static partial class Headless");
+            OpenBrace();
+            bool firstH = true;
+            foreach (var w in headless)
+            {
+                if (!firstH) Blank();
+                firstH = false;
+                EmitHeadless(w);
+            }
+            CloseBrace();
             CloseBrace();
         }
 
@@ -78,9 +105,130 @@ internal sealed class WrapperEmitter
             case WrapperPlanner.WrapperKind.ScalarSetter:
                 EmitScalarSetter(w);
                 break;
+            case WrapperPlanner.WrapperKind.BlockTitleSpans:
+                EmitBlockTitleSpans(w);
+                break;
+            case WrapperPlanner.WrapperKind.BlockAdv:
+                EmitBlockAdv(w);
+                break;
+            case WrapperPlanner.WrapperKind.AppendLinesSpans:
+                EmitAppendLinesSpans(w);
+                break;
+            case WrapperPlanner.WrapperKind.AppendRowCellsLines:
+                EmitAppendRowCellsLines(w);
+                break;
             default:
                 throw new InvalidOperationException($"unhandled WrapperKind {w.Kind}");
         }
+    }
+
+    // _set_block_title_spans(handle, *FfiSpan, len, bool) → fluent BlockTitleSpans(spans, border).
+    // Marshals the styled runs via Batching.WithFfiSpans — the same primitive the hand layer uses
+    // for AppendSpans/AppendLineSpans — and forwards the (ptr, len) pair the extern expects.
+    private void EmitBlockTitleSpans(WrapperPlanner.PlannedWrapper w)
+    {
+        var cls = w.Widget.ClassName;
+        Line($"/// <summary>Set the block title from styled spans (with optional border). Generated from <c>{w.Fn.Name}</c>.</summary>");
+        Line($"public {cls} BlockTitleSpans(ReadOnlySpan<Batching.SpanRun> spans, bool border = true)");
+        OpenBrace();
+        Line("EnsureNotDisposed();");
+        Line("Batching.WithFfiSpans(spans, (p, len) =>");
+        Line($"    Interop.Native.{w.InteropName}(DangerousHandle, p, len, border));");
+        Line("return this;");
+        CloseBrace();
+    }
+
+    // _set_block_adv(handle, u8 borders, u32 borderType, u16 pad×4, *FfiSpan titleSpans, len)
+    // → fluent BlockAdv(border/pad scalars…, ReadOnlySpan<Batching.SpanRun> titleSpans). The title
+    // spans marshal via WithFfiSpans; the richer span-carrying counterpart to the hand WithBlock().
+    private void EmitBlockAdv(WrapperPlanner.PlannedWrapper w)
+    {
+        var cls = w.Widget.ClassName;
+        // Scalar params are indices 1..6 (borders_bits, border_type, pad_l, pad_t, pad_r, pad_b);
+        // index 7 is the FfiSpan ptr, index 8 the len.
+        var scalarSig = new List<string>();
+        var scalarCall = new List<string>();
+        for (int i = 1; i <= 6; i++)
+        {
+            var p = w.Fn.Params[i];
+            var arg = ParamName(p.Name, i);
+            scalarSig.Add($"{TypeMap.Map(p.Type)} {arg}");
+            scalarCall.Add(arg);
+        }
+        Line($"/// <summary>Set the advanced block (borders, padding, styled title spans). Generated from <c>{w.Fn.Name}</c>.</summary>");
+        Line($"public {cls} BlockAdv({string.Join(", ", scalarSig)}, ReadOnlySpan<Batching.SpanRun> titleSpans)");
+        OpenBrace();
+        Line("EnsureNotDisposed();");
+        Line("Batching.WithFfiSpans(titleSpans, (p, len) =>");
+        Line($"    Interop.Native.{w.InteropName}(DangerousHandle, {string.Join(", ", scalarCall)}, p, len));");
+        Line("return this;");
+        CloseBrace();
+    }
+
+    // _append_lines_spans(handle, *FfiLineSpans, len) → AppendLinesSpans(lines) via WithFfiLineSpans.
+    private void EmitAppendLinesSpans(WrapperPlanner.PlannedWrapper w)
+    {
+        var cls = w.Widget.ClassName;
+        Line($"/// <summary>Append multiple lines of styled spans. Generated from <c>{w.Fn.Name}</c>.</summary>");
+        Line($"public {cls} AppendLinesSpans(ReadOnlySpan<ReadOnlyMemory<Batching.SpanRun>> lines)");
+        OpenBrace();
+        Line("EnsureNotDisposed();");
+        Line("Batching.WithFfiLineSpans(lines, (p, len) =>");
+        Line($"    Interop.Native.{w.InteropName}(DangerousHandle, p, len));");
+        Line("return this;");
+        CloseBrace();
+    }
+
+    // _append_row_cells_lines(handle, *FfiCellLines, count) → AppendRowCellsLines(rows)
+    // via WithFfiRowsCellsLines (the rows→cells→lines→spans marshaller).
+    private void EmitAppendRowCellsLines(WrapperPlanner.PlannedWrapper w)
+    {
+        var cls = w.Widget.ClassName;
+        Line($"/// <summary>Append table rows as cells of lines of styled spans. Generated from <c>{w.Fn.Name}</c>.</summary>");
+        Line($"public {cls} AppendRowCellsLines(ReadOnlySpan<Batching.Row> rows)");
+        OpenBrace();
+        Line("EnsureNotDisposed();");
+        Line("Batching.WithFfiRowsCellsLines(rows, (p, len) =>");
+        Line($"    Interop.Native.{w.InteropName}(DangerousHandle, p, len));");
+        Line("return this;");
+        CloseBrace();
+    }
+
+    // headless_render_<w>(width, height, [handle], [extra scalars], out text) → static string helper
+    // on Testing.Headless, mirroring the hand RenderParagraph/RenderList idiom (marshal out-string,
+    // free with ratatui_string_free). Widget operands are passed as the ergonomic widget type.
+    private void EmitHeadless(WrapperPlanner.PlannedWrapper w)
+    {
+        var shape = w.Headless ?? throw new InvalidOperationException("HeadlessRender wrapper missing shape");
+
+        var sig = new List<string> { "int width", "int height" };
+        var call = new List<string> { "(ushort)width", "(ushort)height" };
+        if (shape.WidgetParamClass is { Length: > 0 } wc)
+        {
+            var argName = char.ToLowerInvariant(wc[0]) + wc[1..];
+            sig.Add($"{wc} {argName}");
+            call.Add($"{argName}.DangerousHandle");
+        }
+        foreach (var ex in shape.ExtraScalars)
+        {
+            var arg = ParamName(ex.Name, sig.Count);
+            sig.Add($"{TypeMap.Map(ex.Type)} {arg}");
+            call.Add(arg);
+        }
+
+        Line($"/// <summary>Headless render to a text snapshot. Generated from <c>{w.Fn.Name}</c>.</summary>");
+        Line($"public static string {shape.MethodName}({string.Join(", ", sig)})");
+        OpenBrace();
+        if (shape.WidgetParamClass is { Length: > 0 } wc2)
+        {
+            var argName = char.ToLowerInvariant(wc2[0]) + wc2[1..];
+            Line($"if ({argName} is null) throw new ArgumentNullException(nameof({argName}));");
+        }
+        Line($"var ok = Interop.Native.{w.InteropName}({string.Join(", ", call)}, out var ptr);");
+        Line($"if (!ok || ptr == IntPtr.Zero) throw new InvalidOperationException(\"Headless {shape.MethodName} render failed\");");
+        Line("try { return Marshal.PtrToStringUTF8(ptr) ?? string.Empty; }");
+        Line("finally { Interop.Native.RatatuiStringFree(ptr); }");
+        CloseBrace();
     }
 
     // _set_block_title(handle, string?, bool) → fluent Title(string? title, bool border = true)

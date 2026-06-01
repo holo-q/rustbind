@@ -35,6 +35,8 @@ internal sealed class WrapperPlanner
     private readonly Dictionary<string, Widget> _widgets;
     // every public method name already present per widget class (collision set).
     private readonly Dictionary<string, HashSet<string>> _handMethods;
+    // hand-written method names on the curated headless surface (Testing.Headless) — collision set.
+    private readonly HashSet<string> _headlessMethods;
 
     internal WrapperPlanner(
         Manifest m,
@@ -50,7 +52,7 @@ internal sealed class WrapperPlanner
         // Exclude the generated wrappers file itself from the hand-method collision scan:
         // its own emitted members must not register as hand-written "collisions" on a regen
         // (which would silently zero the wrapper set on the second run).
-        (_widgets, _handMethods) = ScanWidgets(srcDir, cfg, generatedWrappersPath);
+        (_widgets, _handMethods, _headlessMethods) = ScanWidgets(srcDir, cfg, generatedWrappersPath);
     }
 
     /// <summary>A wrappable consumer widget class: its C# name, its FFI group token, the file it lives in.</summary>
@@ -59,13 +61,31 @@ internal sealed class WrapperPlanner
     /// <summary>The verb shape a manifest fn falls into — drives whether/how it is wrapped.</summary>
     internal enum WrapperKind
     {
-        ScalarSetter,   // _set_<prop>(handle, prim…/FfiStyle…)  → fluent method returning the widget
-        BlockTitle,     // _set_block_title(handle, string?, bool) → Title(string?, bool border = true)
+        ScalarSetter,        // _set_<prop>(handle, prim…/FfiStyle…)  → fluent method returning the widget
+        BlockTitle,          // _set_block_title(handle, string?, bool) → Title(string?, bool border = true)
+        BlockTitleSpans,     // _set_block_title_spans(handle, *FfiSpan, len, bool) → BlockTitleSpans(spans, border)
+        BlockAdv,            // _set_block_adv(handle, u8, u32, u16×4, *FfiSpan, len) → BlockAdv(border/pad…, titleSpans)
+        AppendLinesSpans,    // _append_lines_spans(handle, *FfiLineSpans, len) → AppendLinesSpans(lines)
+        AppendRowCellsLines, // _append_row_cells_lines(handle, *FfiCellLines, len) → AppendRowCellsLines(rows)
+        HeadlessRender,      // headless_render_<w>(w,h[,handle][,extra], out text) → static Testing.Headless helper
     }
 
-    /// <summary>One planned generated member, bound to its widget group.</summary>
+    /// <summary>
+    /// One planned generated member. <see cref="Widget"/> is the bound widget class for the
+    /// widget-attached kinds; for <see cref="WrapperKind.HeadlessRender"/> it carries the
+    /// headless-helper descriptor instead (the member is emitted as a static into Testing.Headless).
+    /// </summary>
     internal sealed record PlannedWrapper(
-        Widget Widget, IrFunction Fn, WrapperKind Kind, string Method, string InteropName);
+        Widget Widget, IrFunction Fn, WrapperKind Kind, string Method, string InteropName,
+        HeadlessShape? Headless = null);
+
+    /// <summary>
+    /// Shape of a headless-render helper: the optional widget operand (canvas/linegauge take a
+    /// handle; logo/mascot are standalone), any extra scalar args (size, eye), and the static
+    /// method name (RenderCanvas, RenderLogo, …). The out-text param is always the last param.
+    /// </summary>
+    internal sealed record HeadlessShape(
+        string MethodName, string? WidgetParamClass, IReadOnlyList<IrParam> ExtraScalars);
 
     /// <summary>One fn excluded from generation, with the one-line reason for the residue report.</summary>
     internal sealed record Excluded(string Fn, string Reason, bool DeliberatelyRaw);
@@ -84,6 +104,14 @@ internal sealed class WrapperPlanner
             // Only the genuine residue is in scope — fns the hand layer already wraps stay untouched.
             if (HasWrapper(f)) continue;
 
+            // Headless renders are a non-widget group ("headless") but DO map to a curated static
+            // surface (Testing.Headless). Plan them as static helpers, mirroring the hand class.
+            if (TryPlanHeadless(f, out var headlessPlan))
+            {
+                wrappers.Add(headlessPlan!);
+                continue;
+            }
+
             var (group, verb) = SplitGroupVerb(f.Name);
 
             // Not bound to a detected widget class → utility / non-widget surface.
@@ -100,7 +128,7 @@ internal sealed class WrapperPlanner
                 continue;
             }
 
-            var method = kind.Value == WrapperKind.ScalarSetter ? ScalarMethodName(f) : MethodName(verb, kind.Value);
+            var method = MethodNameFor(f, kind.Value);
             if (_handMethods.TryGetValue(widget.ClassName, out var hand) && hand.Contains(method))
             {
                 excluded.Add(new Excluded(f.Name,
@@ -128,11 +156,23 @@ internal sealed class WrapperPlanner
 
     // ---- verb classification --------------------------------------------------
 
-    // A scalar fluent setter: leading verb is `set`, every param after the handle (index 0)
-    // is a primitive scalar or an FfiStyle value-struct. These are the wrappers a human writes
-    // identically every time (cf. List.Selected, BarChart Values) — exactly the regular pattern.
+    // Classify a widget-bound fn into a generatable shape, or null to leave it raw.
+    // The styled-span families (block_title_spans, block_adv, append_lines_spans,
+    // append_row_cells_lines) all marshal through the consumer's Batching.* primitives, so the
+    // generated body is a thin, deterministic call into WithFfiSpans / WithFfiLineSpans /
+    // WithFfiRowsCellsLines — the exact idiom the hand layer already uses (Paragraph.AppendSpans).
     private WrapperKind? Classify(IrFunction f, string verb)
     {
+        // Span families first — these are `set`/`append` verbs with FFI span/line/cell pointers.
+        if (f.Name.EndsWith("_set_block_title_spans", StringComparison.Ordinal) && IsBlockTitleSpans(f))
+            return WrapperKind.BlockTitleSpans;
+        if (f.Name.EndsWith("_set_block_adv", StringComparison.Ordinal) && IsBlockAdv(f))
+            return WrapperKind.BlockAdv;
+        if (f.Name.EndsWith("_append_lines_spans", StringComparison.Ordinal) && IsLineSpansAppend(f))
+            return WrapperKind.AppendLinesSpans;
+        if (f.Name.EndsWith("_append_row_cells_lines", StringComparison.Ordinal) && IsRowCellsLinesAppend(f))
+            return WrapperKind.AppendRowCellsLines;
+
         if (verb is not "set") return null;
         if (f.Params.Count < 2) return null; // handle + at least one value
 
@@ -149,6 +189,27 @@ internal sealed class WrapperPlanner
         return WrapperKind.ScalarSetter;
     }
 
+    // _set_block_title_spans(handle, *const FfiSpan, usize len, bool show_border)
+    private static bool IsBlockTitleSpans(IrFunction f) =>
+        f.Params.Count == 4 && IsPtrToStruct(f.Params[1].Type, "FfiSpan")
+        && IsUsize(f.Params[2].Type) && IsBool(f.Params[3].Type);
+
+    // _set_block_adv(handle, u8 borders, u32 border_type, u16 pad_l/t/r/b, *const FfiSpan, usize len)
+    private static bool IsBlockAdv(IrFunction f) =>
+        f.Params.Count == 9
+        && IsPrim(f.Params[1].Type, "u8") && IsPrim(f.Params[2].Type, "u32")
+        && IsPrim(f.Params[3].Type, "u16") && IsPrim(f.Params[4].Type, "u16")
+        && IsPrim(f.Params[5].Type, "u16") && IsPrim(f.Params[6].Type, "u16")
+        && IsPtrToStruct(f.Params[7].Type, "FfiSpan") && IsUsize(f.Params[8].Type);
+
+    // _append_lines_spans(handle, *const FfiLineSpans, usize len)
+    private static bool IsLineSpansAppend(IrFunction f) =>
+        f.Params.Count == 3 && IsPtrToStruct(f.Params[1].Type, "FfiLineSpans") && IsUsize(f.Params[2].Type);
+
+    // _append_row_cells_lines(handle, *const FfiCellLines, usize cell_count)
+    private static bool IsRowCellsLinesAppend(IrFunction f) =>
+        f.Params.Count == 3 && IsPtrToStruct(f.Params[1].Type, "FfiCellLines") && IsUsize(f.Params[2].Type);
+
     private bool IsBlockTitle(IrFunction f)
     {
         // name shape: <group>_set_block_title  (NOT _spans / _alignment — those are distinct verbs)
@@ -164,19 +225,90 @@ internal sealed class WrapperPlanner
     private static bool IsScalar(IrType t) => t.Kind is "prim" or "char";
     private static bool IsBool(IrType t) => t.Kind == "prim" && t.Name == "bool";
     private static bool IsFfiStyle(IrType t) => t is { Kind: "struct", Opaque: false, Name: "FfiStyle" };
+    private static bool IsPrim(IrType t, string name) => t.Kind == "prim" && t.Name == name;
+    private static bool IsUsize(IrType t) => t.Kind == "prim" && t.Name == "usize";
+    private static bool IsPtrToStruct(IrType t, string structName) =>
+        t.Kind == "ptr" && t.Elem is { Kind: "struct", Name: var n } && n == structName;
+    private static bool IsOpaquePtr(IrType t) => t.Kind == "ptr" && t.Elem is { Kind: "struct", Opaque: true };
+    // *mut *mut c_char — the out-string the headless renders write (freed with ratatui_string_free).
+    private static bool IsOutString(IrType t) =>
+        t.Kind == "ptr" && t.Elem is { Kind: "ptr", Elem.Kind: "char" };
 
     // ---- method naming --------------------------------------------------------
 
-    // set_<prop> → PascalCase(prop), with the org-idiom collapse `block_title` → `Title`
-    // so generated names are indistinguishable from the hand layer (Title, TitleAlignment).
-    private static string MethodName(string verb, WrapperKind kind)
+    // The generated method name for a widget-attached wrapper, by kind. Names are chosen to be
+    // indistinguishable from the hand layer (Title, BlockTitleSpans, BlockAdv, AppendLinesSpans).
+    internal static string MethodNameFor(IrFunction f, WrapperKind kind) => kind switch
     {
-        _ = verb;
-        return kind switch
+        WrapperKind.ScalarSetter => ScalarMethodName(f),
+        WrapperKind.BlockTitle => "Title",
+        WrapperKind.BlockTitleSpans => "BlockTitleSpans",
+        WrapperKind.BlockAdv => "BlockAdv",
+        WrapperKind.AppendLinesSpans => "AppendLinesSpans",
+        WrapperKind.AppendRowCellsLines => "AppendRowCellsLines",
+        _ => throw new InvalidOperationException($"MethodNameFor: unhandled widget kind {kind}"),
+    };
+
+    // ---- headless render planning ---------------------------------------------
+
+    // headless_render_<widget>(width:u16, height:u16, [handle], [extra scalars…], out_text:**char) -> bool.
+    // These map to the curated Testing.Headless static surface (RenderCanvas, RenderLogo, …). The
+    // shape is rigid: first two params are width/height, the last is the out-string, the middle is
+    // either an opaque widget handle (→ a `W widget` operand) and/or extra scalar args (size, eye).
+    private bool TryPlanHeadless(IrFunction f, out PlannedWrapper? plan)
+    {
+        plan = null;
+        const string prefix = "ratatui_headless_render_";
+        if (!f.Name.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        var ps = f.Params;
+        // Minimum shape: (width, height, out_text). Frame/cells variants take arrays — those are
+        // already hand-curated (RenderFrame*), and their array params fail the scalar/handle test.
+        if (ps.Count < 3) return false;
+        if (!IsPrim(ps[0].Type, "u16") || !IsPrim(ps[1].Type, "u16")) return false;
+        if (!IsOutString(ps[^1].Type)) return false;
+
+        string? widgetClass = null;
+        var extras = new List<IrParam>();
+        for (int i = 2; i < ps.Count - 1; i++)
         {
-            WrapperKind.BlockTitle => "Title",
-            _ => throw new InvalidOperationException("MethodName(verb, kind) for ScalarSetter must use the prop overload"),
-        };
+            var t = ps[i].Type;
+            if (IsOpaquePtr(t))
+            {
+                if (widgetClass is not null) return false; // only one handle operand supported
+                // Resolve the opaque struct (FfiCanvas → Canvas) to a detected widget class.
+                var structName = t.Elem!.Name!;          // e.g. FfiCanvas
+                var token = structName.StartsWith("Ffi", StringComparison.Ordinal)
+                    ? structName[3..].ToLowerInvariant() : structName.ToLowerInvariant();
+                if (!_widgets.TryGetValue(token, out var w)) return false;
+                widgetClass = w.ClassName;
+            }
+            else if (IsScalar(t))
+            {
+                extras.Add(ps[i]);
+            }
+            else
+            {
+                return false; // anything else (arrays etc.) → hand-curated, not generated here
+            }
+        }
+
+        // Static helper name: Render<Suffix>. Suffix is the post-`headless_render_` segment(s),
+        // run through the configured method-name casing so ratatuilogo → Logo etc. matches the
+        // hand surface (RenderParagraph, RenderLogo). We reuse the entrypoint alias machinery by
+        // deriving from the interop method name (RatatuiHeadlessRenderLogo → Logo).
+        var interop = _naming.MethodName(f.Name);     // e.g. RatatuiHeadlessRenderLogo
+        const string marker = "HeadlessRender";
+        int at = interop.IndexOf(marker, StringComparison.Ordinal);
+        var suffix = at >= 0 ? interop[(at + marker.Length)..] : interop;
+        var method = "Render" + suffix;
+
+        // Collision: a hand-written Testing.Headless method of the same name wins.
+        if (_headlessMethods.Contains(method)) return false;
+
+        plan = new PlannedWrapper(
+            new Widget(widgetClass ?? "", "", ""), f, WrapperKind.HeadlessRender, method, interop,
+            new HeadlessShape(method, widgetClass, extras));
+        return true;
     }
 
     internal static string ScalarMethodName(IrFunction f)
@@ -222,9 +354,13 @@ internal sealed class WrapperPlanner
     {
         var name = f.Name;
         if (name.Contains("headless_render"))
-            return new Excluded(name, "headless render — lives in Testing.Headless, hand-curated", false);
+            // Reached only when a headless fn fails TryPlanHeadless's strict shape (e.g. array params
+            // on the frame/cells variants) — those are the hand-curated RenderFrame* helpers.
+            return new Excluded(name, "headless render — frame/cells variant, hand-curated in Testing.Headless", true);
         if (name.Contains("_layout_split"))
-            return new Excluded(name, "layout solver — out-buffer geometry, lives in Layout (hand idiom)", false);
+            // The ergonomic split surface (Layout.Split*) is a hand-written pure-C# constraint solver;
+            // these FFI out-buffer split exports are redundant to it, so deliberately left raw.
+            return new Excluded(name, "covered by Layout.Split* (out-rect geometry, hand pure-C# solver)", true);
         if (name is "ratatui_ffi_version" or "ratatui_ffi_feature_bits")
             return new Excluded(name, "library metadata — version/feature probe, not widget-bound", true);
         if (name.Contains("_clear_in"))
@@ -249,13 +385,14 @@ internal sealed class WrapperPlanner
 
     // ---- widget detection -----------------------------------------------------
 
-    private static (Dictionary<string, Widget>, Dictionary<string, HashSet<string>>) ScanWidgets(
+    private static (Dictionary<string, Widget>, Dictionary<string, HashSet<string>>, HashSet<string>) ScanWidgets(
         string srcDir, BindConfig cfg, string? excludePath)
     {
         var widgets = new Dictionary<string, Widget>();
         var handMethods = new Dictionary<string, HashSet<string>>();
+        var headlessMethods = new HashSet<string>();
         if (string.IsNullOrEmpty(srcDir) || !Directory.Exists(srcDir))
-            return (widgets, handMethods);
+            return (widgets, handMethods, headlessMethods);
         var excludeFull = string.IsNullOrEmpty(excludePath) ? null : Path.GetFullPath(excludePath);
 
         // class name → snake group token, honouring the compound-word lexicon in reverse
@@ -298,6 +435,17 @@ internal sealed class WrapperPlanner
             }
         }
 
-        return (widgets, handMethods);
+        // Harvest the curated headless surface's method names (the static `Headless` class under
+        // Testing/) so generated headless helpers never overwrite a hand-written one.
+        foreach (var path in Directory.EnumerateFiles(srcDir, "*.cs", SearchOption.AllDirectories))
+        {
+            if (excludeFull is not null && Path.GetFullPath(path) == excludeFull) continue;
+            var src = File.ReadAllText(path);
+            if (!src.Contains("class Headless", StringComparison.Ordinal)) continue;
+            foreach (Match mm in methodRx.Matches(src))
+                headlessMethods.Add(mm.Groups["m"].Value);
+        }
+
+        return (widgets, handMethods, headlessMethods);
     }
 }
