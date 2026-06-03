@@ -465,23 +465,11 @@ fn main() {
     // origin's `--lib-rs`/`--cargo-toml`/`--out` flags remain as explicit overrides.
     let ffi_crate = arg_value(&args, "--ffi-crate").map(PathBuf::from);
 
-    let lib_rs = arg_value(&args, "--lib-rs")
-        .map(PathBuf::from)
-        .or_else(|| ffi_crate.as_ref().map(|c| c.join("src/lib.rs")))
-        .unwrap_or_else(|| {
-            eprintln!("rustbind-manifest: need --ffi-crate <dir> or --lib-rs <path>");
-            std::process::exit(2);
-        });
+    let lib_rs_override = arg_value(&args, "--lib-rs").map(PathBuf::from);
     let cargo_toml = arg_value(&args, "--cargo-toml")
         .map(PathBuf::from)
         .or_else(|| ffi_crate.as_ref().map(|c| c.join("Cargo.toml")))
-        .unwrap_or_else(|| {
-            lib_rs
-                .parent()
-                .and_then(|p| p.parent())
-                .map(|c| c.join("Cargo.toml"))
-                .unwrap_or_else(|| PathBuf::from("Cargo.toml"))
-        });
+        .unwrap_or_else(|| PathBuf::from("Cargo.toml"));
     let out = arg_value(&args, "--out")
         .map(PathBuf::from)
         .or_else(|| ffi_crate.as_ref().map(|c| c.join("bindings.json")))
@@ -491,16 +479,37 @@ fn main() {
     // IR carries `<dep>_version`; when omitted it carries no upstream key at all.
     let upstream_dep = arg_value(&args, "--upstream-dep");
 
-    let src = std::fs::read_to_string(&lib_rs)
-        .unwrap_or_else(|e| panic!("read {}: {e}", lib_rs.display()));
-    let file = syn::parse_file(&src).expect("parse lib.rs with syn");
+    // Acquire the crate's FULL post-macro-expansion source. A mature FFI crate
+    // generates a large fraction of its surface via macro_rules! (palette/symbol
+    // getters, widget block/style/title setters) and splits the rest across a
+    // module tree (src/ffi/widgets/*.rs, …) plus `include!`d generated files.
+    // syn expands NONE of that — `mod foo;`, `include!(…)`, and macro invocations
+    // are all opaque to a raw-source parse — so parsing files directly sees only
+    // the literal `#[no_mangle]` fns (≈half the real ABI). Instead, expand the
+    // whole crate with nightly rustc (`-Zunpretty=expanded`): every module
+    // inlined, every macro expanded, in one parseable dump that carries the
+    // complete typed surface. `--lib-rs <file>` parses exactly one file as-is
+    // (no expansion) — an escape hatch for testing or genuinely macro-free crates.
+    let src: String = if let Some(f) = &lib_rs_override {
+        std::fs::read_to_string(f).unwrap_or_else(|e| panic!("read {}: {e}", f.display()))
+    } else if let Some(dir) = ffi_crate.as_ref() {
+        expand_crate(dir)
+    } else {
+        eprintln!("rustbind-manifest: need --ffi-crate <dir> or --lib-rs <file>");
+        std::process::exit(2);
+    };
+    let parsed = syn::parse_file(&src).expect("parse (expanded) crate source with syn");
+    // Expanded source nests the module tree as inline `mod foo { … }` blocks —
+    // flatten descends into them so items from every module land in one list.
+    let mut all_items: Vec<Item> = Vec::new();
+    flatten_items(parsed.items, &mut all_items);
 
     // ----- pass 1: collect repr(C) struct names + enums + bitflags -----
     let mut struct_items: Vec<&syn::ItemStruct> = Vec::new();
     let mut enums: Vec<IrEnum> = Vec::new();
     let mut bitflags: Vec<IrEnum> = Vec::new();
 
-    for item in &file.items {
+    for item in &all_items {
         match item {
             Item::Struct(s) => {
                 if repr_of(&s.attrs).as_deref() == Some("C") {
@@ -577,12 +586,17 @@ fn main() {
             opaque_structs.push(name);
         }
     }
-    value_structs.sort_by(|a, b| a.name.cmp(&b.name));
+    // Expanded source can surface the same repr(C) struct from two module paths
+    // (a type defined in lib.rs and mirrored in a submodule are distinct Rust
+    // types but one ABI shape). Collapse by name — and LOUD-FAIL if two
+    // same-named structs disagree on layout, which would be a real ABI ambiguity.
+    dedup_value_structs(&mut value_structs);
     opaque_structs.sort();
+    opaque_structs.dedup();
 
     // ----- pass 3: functions -----
     let mut functions: Vec<IrFunction> = Vec::new();
-    for item in &file.items {
+    for item in &all_items {
         if let Item::Fn(f) = item {
             if !has_no_mangle(&f.attrs) || !is_extern_c(&f.sig) {
                 continue;
@@ -614,9 +628,42 @@ fn main() {
             });
         }
     }
+    // --- bitflags harvest from RAW source ---------------------------------
+    // Expansion turns `bitflags! { struct X: u16 { const … } }` into a plain
+    // struct + impl-const block, so the named bit constants are unrecoverable
+    // from the expanded parse (which is why pass-1 found none above). Read them
+    // from the raw source tree, where they're still literal `bitflags!` macros.
+    let raw_files: Vec<PathBuf> = if let Some(dir) = ffi_crate.as_ref() {
+        collect_rs_files(&dir.join("src"))
+    } else if let Some(f) = &lib_rs_override {
+        vec![f.clone()]
+    } else {
+        Vec::new()
+    };
+    for path in raw_files {
+        let raw = std::fs::read_to_string(&path).unwrap_or_default();
+        let Ok(rf) = syn::parse_file(&raw) else { continue };
+        let mut raw_items = Vec::new();
+        flatten_items(rf.items, &mut raw_items);
+        for item in &raw_items {
+            if let Item::Macro(m) = item {
+                if m.mac.path.segments.last().map(|s| s.ident.to_string())
+                    == Some("bitflags".to_string())
+                {
+                    if let Some(bf) = parse_bitflags(&m.mac.tokens.to_string()) {
+                        bitflags.push(bf);
+                    }
+                }
+            }
+        }
+    }
+
     functions.sort_by(|a, b| a.name.cmp(&b.name));
+    functions.dedup_by(|a, b| a.name == b.name);
     enums.sort_by(|a, b| a.name.cmp(&b.name));
+    enums.dedup_by(|a, b| a.name == b.name);
     bitflags.sort_by(|a, b| a.name.cmp(&b.name));
+    bitflags.dedup_by(|a, b| a.name == b.name);
 
     let cargo_src = std::fs::read_to_string(&cargo_toml).unwrap_or_default();
     let ffi_version = scrape_ffi_version(&cargo_src);
@@ -739,6 +786,106 @@ fn expr_to_int_string(expr: &syn::Expr) -> String {
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     let pos = args.iter().position(|a| a == flag)?;
     args.get(pos + 1).cloned()
+}
+
+/// Sort value-structs by name and collapse duplicates (same struct surfaced
+/// from two module paths in the expanded source). Two same-named structs that
+/// disagree on field layout are an ABI ambiguity → panic loudly rather than
+/// silently pick one.
+fn dedup_value_structs(v: &mut Vec<IrValueStruct>) {
+    v.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut i = 0;
+    while i + 1 < v.len() {
+        if v[i].name == v[i + 1].name {
+            let a = serde_json::to_string(&v[i].fields).unwrap_or_default();
+            let b = serde_json::to_string(&v[i + 1].fields).unwrap_or_default();
+            if a != b {
+                panic!(
+                    "value-struct `{}` defined twice with DIFFERENT layouts — \
+                     ambiguous ABI:\n  {a}\n  {b}",
+                    v[i].name
+                );
+            }
+            v.remove(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Recursively collect every `.rs` file under `dir`, sorted for determinism.
+/// Used only for the bitflags harvest (see main) — bitflags! macros are the one
+/// thing `-Zunpretty=expanded` destroys, so they're read from raw source.
+fn collect_rs_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_rs_files_into(dir, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_rs_files_into(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files_into(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Expand a crate to a single post-macro source dump via nightly rustc
+/// (`-Zunpretty=expanded`): all modules inlined, all macro_rules! expanded. This
+/// is the only source that carries the crate's COMPLETE typed FFI surface
+/// (literal + macro-generated). Requires a nightly toolchain on PATH; panics
+/// loudly with rustc's stderr if expansion fails (a broken crate is not a
+/// manifest the pipeline should silently half-emit).
+fn expand_crate(dir: &Path) -> String {
+    // `-Zunpretty=expanded` is nightly-only. Select nightly via RUSTUP_TOOLCHAIN
+    // rather than a `+nightly` arg: the env var is honored by a rustup-managed
+    // cargo and harmlessly ignored otherwise, and it survives cargo wrappers
+    // (e.g. rheo) that don't parse the `+toolchain` directive.
+    let out = std::process::Command::new("cargo")
+        .args([
+            "rustc", "--lib", "--profile", "check", "--", "-Zunpretty=expanded",
+        ])
+        .env("RUSTUP_TOOLCHAIN", "nightly")
+        .current_dir(dir)
+        .output()
+        .unwrap_or_else(|e| {
+            panic!(
+                "spawn `cargo rustc -Zunpretty=expanded` in {}: {e} \
+                 (is a nightly toolchain installed?)",
+                dir.display()
+            )
+        });
+    if !out.status.success() {
+        panic!(
+            "cargo expand failed in {}:\n{}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    String::from_utf8(out.stdout).expect("expanded source is valid UTF-8")
+}
+
+/// Append a parsed file's items to the aggregate, descending into inline
+/// `mod foo { … }` blocks. File-based `mod foo;` declarations carry no content
+/// and are pushed as-is (harmless — they hold no FFI items; the real items
+/// arrive via the globbed `foo.rs`).
+fn flatten_items(items: Vec<Item>, out: &mut Vec<Item>) {
+    for item in items {
+        if let Item::Mod(m) = &item {
+            if let Some((_, inner)) = &m.content {
+                flatten_items(inner.clone(), out);
+                continue;
+            }
+        }
+        out.push(item);
+    }
 }
 
 // Silence unused-import lint for Path in some build configs.
