@@ -9,6 +9,9 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>Rustbind</AssemblyName>
     <RootNamespace>Rustbind</RootNamespace>
+    <Description>rustbind C# emitter: consume bindings.json + a BindConfig, emit P/Invoke interop + ergonomic wrappers with parity/residue reports.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/holo-q/rustbind</RepositoryUrl>
   </PropertyGroup>
 
   <ItemGroup>

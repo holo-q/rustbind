@@ -3,18 +3,27 @@
 **One Rust FFI crate is the ABI truth; bindings are generated, never hand-maintained.**
 
 `rustbind` is a reusable Rust→C# (and, later, Py/TS) FFI binding generator,
-extracted from the Ratatui.cs codegen pipeline and generalized to bind *any* org
+extracted from the Ratatui.cs codegen pipeline and generalized to bind *any*
 Rust crate. Point it at a crate's `extern "C"` surface and it emits the interop
-layer — hand-drift becomes structurally impossible.
+layer (P/Invoke) plus ergonomic wrappers — hand-drift becomes structurally
+impossible.
+
+Two stages, one IR in the middle:
 
 ```
-<any rust ffi crate>/src/lib.rs ──manifest (syn)──► bindings.json (typed IR)
-                                                          │
-                                          rustbind gen-cs --config <BindConfig>
-                                                          │
-                                                          ▼
-                                              <Consumer>/Interop/Native.cs
+<any rust ffi crate>  ──manifest-gen (nightly-expand + syn)──► bindings.json (typed IR)
+                                                                    │
+                                                emitter: gen-cs --config <BindConfig>
+                                                                    │
+                                                                    ▼
+                                            <Consumer>/Interop/Native.cs + wrappers
+                                            + parity-report.txt + residue.txt
 ```
+
+The IR (`bindings.json`) is the contract. `manifest-gen` produces it; the C#
+emitter consumes it. New language emitters are just new consumers of the same IR
+— today they live in their own binding repos (e.g. `ratatui-py`, `ratatui-ts`
+ship their own Python/TS emitters); the C# emitter here is the first in-tree one.
 
 ## Origin
 
@@ -28,11 +37,48 @@ lifts that config into a `BindConfig` and keeps the engine generic.
 
 ## Components
 
-| Component | From | Role |
-|---|---|---|
-| `manifest-gen/` (Rust, syn) | `ratatui-ffi/codegen/src/main.rs` | parse a crate's `lib.rs` `extern "C"` surface → `bindings.json` (typed IR). Crate-agnostic: input lib.rs path is an arg; drop the ratatui-version scrape (keep `ffi_version` from Cargo.toml). |
-| `Rustbind.Codegen/` (C#) | `Ratatui.cs/tools/Codegen/` | `bindings.json` + `BindConfig` → `Native.cs` DllImports. `Emitter`/`Ir`/`Naming`/`TypeMap`/`Parity` are already generic; `Overrides` becomes a per-binding table referenced by the config. |
-| `BindConfig` | the 13 hardcoded ratatui strings in `Emitter.cs` | `{ namespace, libName, ffiDirEnvVar, ffiPathEnvVar, versionProbeFn, nativeSearchPaths, overridesPath, outPath }`. |
+| Component | Role |
+|---|---|
+| `manifest-gen/` (Rust crate, syn) | Extract a crate's C-ABI surface → `bindings.json` (typed IR). Crate-agnostic; the crate root is `--ffi-crate <dir>`. Standalone cargo crate (`publish = false`) so `syn` & friends never enter a shipped cdylib's dep tree. |
+| `src/Rustbind/` (C# emitter) | `bindings.json` + `BindConfig` → `Native.cs` P/Invoke + ergonomic wrappers + parity/residue reports. `Emitter`/`Ir`/`Naming`/`TypeMap`/`Parity`/`WrapperEmitter` are generic; `Overrides` is a per-binding data table referenced by the config. |
+| `BindConfig` (`BindConfig.cs`) | The entire per-crate coupling, lifted out of the engine: `{ namespace, libName, ffiDirEnvVar, ffiPathEnvVar, versionProbeFn, nativeSearchPaths, overridesPath, outPath }` + naming lexicons. |
+
+### Why nightly expansion, not raw `lib.rs` parsing
+
+A mature FFI crate generates a large fraction of its surface via `macro_rules!`
+and splits the rest across a module tree (`src/ffi/widgets/*.rs`, …) plus
+`include!`d files. `syn` expands none of that — `mod foo;`, `include!(…)`, and
+macro invocations are opaque to a raw-source parse, which sees only the literal
+`#[no_mangle]` fns (≈half the real ABI). So `manifest-gen` expands the whole
+crate with nightly rustc (`cargo rustc --lib --profile check -- -Zunpretty=expanded`,
+nightly selected via `RUSTUP_TOOLCHAIN`): every module inlined, every macro
+expanded, one parseable dump carrying the complete typed surface. The one thing
+expansion destroys is `bitflags!` (it lowers to a plain struct + impl-const
+block), so bitflags are harvested separately from the raw source tree where they
+remain literal macros. **A nightly toolchain must be on PATH.**
+
+## The IR — `bindings.json`
+
+The contract between the two stages. A typed, language-neutral, deterministic
+(sorted) snapshot of a crate's C-ABI surface:
+
+```json
+{
+  "schema": 1,
+  "ffi_version": "0.2.6",          // crate version from its Cargo.toml
+  "ratatui_version": "0.30",       // optional upstream pin, only with --upstream-dep
+  "functions":      [ /* name, params:[{name,type}], ret, cfg_feature?, doc? */ ],
+  "value_structs":  [ /* repr(C) structs — field ORDER is the C layout */ ],
+  "opaque_structs": [ "FfiTerminal", ... ],   // handle types, only ever crossed as pointers
+  "enums":          [ /* #[repr(uN)] enums w/ computed discriminants */ ],
+  "bitflags":       [ /* bitflags! structs, same shape as enums */ ]
+}
+```
+
+Types are a tagged union on `kind` (`prim` / `char` / `void` / `ptr` /
+`struct`), so `*const c_char` is `ptr(const, char)` and `*mut FfiTerminal` is
+`ptr(mut, struct FfiTerminal opaque=true)`. Each emitter maps these to its own
+language's interop primitives.
 
 ## The BindConfig surface (the entire ratatui-coupling, lifted)
 
@@ -91,6 +137,27 @@ PascalCasing with a neutral default banner.
 
 ## Build
 
-`rustbind` is rk-registered for the C# side; `manifest-gen` is a standalone cargo
-crate (syn stays out of any published cdylib). Verification is build-only
-(generate → `rk build` / `cargo build`), never run.
+`manifest-gen` is a standalone cargo crate; the C# emitter is a `net10.0`
+console app. Verification is build-only (generate → build), never run:
+
+```sh
+cargo build --manifest-path manifest-gen/Cargo.toml   # the Rust extractor
+# C# emitter:
+dotnet build src/Rustbind/Rustbind.csproj             # or `rk build` in-org
+```
+
+### Sibling path-deps (org clone-the-tree convention)
+
+The C# emitter binds its `BindConfig`/overrides TOML through **Tomatonl**, the
+org's reflection-free TOML library, via a `ProjectReference`:
+
+```
+repo-lib/Tomatonl/src/Tomatonl            — the TOML lib
+repo-lib/Tomatonl/src/Tomatonl.Generator  — its source-gen binder (referenced as an analyzer)
+```
+
+This is the standard org sibling-clone pattern, **not** a bug: clone the org
+tree so `../../../../repo-lib/Tomatonl` resolves. To build the C# emitter
+standalone, clone `Tomatonl` alongside this repo under a sibling `repo-lib/`.
+The Rust `manifest-gen` crate has no path-deps — it uses only crates.io
+(`syn`/`serde`/`quote`/`proc-macro2`) and builds anywhere.
